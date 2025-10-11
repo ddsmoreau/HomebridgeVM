@@ -58,6 +58,32 @@ export { LogLevel } from './logger.js'
 export type { Logger, Logging } from './logger.js'
 
 /**
+ * Export Matter shared types for UI integration
+ */
+export type {
+  MatterAccessoriesResponse,
+  MatterAccessoryInfo,
+  MatterBridgeMetadata,
+  MatterCommissioningInfo,
+  MatterServerConfig,
+} from './matter/matterSharedTypes.js'
+
+export {
+  ChildMatterMessageType,
+  MatterBridgeStatus,
+} from './matter/matterSharedTypes.js'
+
+/**
+ * Export Matter types for Plugin API
+ */
+export type { MatterAccessory, MatterConfig } from './matter/matterTypes.js'
+
+/**
+ * Export Matter device types and clusters
+ */
+export { clusters, devices, deviceTypes } from './matter/matterTypes.js'
+
+/**
  * Export Platform Accessory const enums
  */
 export { PlatformAccessoryEvent } from './platformAccessory.js'

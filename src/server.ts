@@ -21,12 +21,14 @@ import chalk from 'chalk'
 import { AccessoryEventTypes, MDNSAdvertiser } from 'hap-nodejs'
 import qrcode from 'qrcode-terminal'
 
-import { HomebridgeAPI, PluginType } from './api.js'
+import { HomebridgeAPI, InternalAPIEvent, PluginType } from './api.js'
 import { BridgeService } from './bridgeService.js'
 import { ChildBridgeService } from './childBridgeService.js'
 import { ExternalPortService } from './externalPortService.js'
 import { IpcIncomingEvent, IpcOutgoingEvent, IpcService } from './ipcService.js'
 import { Logger } from './logger.js'
+import { MatterConfigValidator, MatterServer } from './matter/index.js'
+import { PlatformAccessory } from './platformAccessory.js'
 import { PluginManager } from './pluginManager.js'
 import { User } from './user.js'
 import { validMacAddress } from './util/mac.js'
@@ -73,7 +75,14 @@ export class Server {
   private readonly config: HomebridgeConfig
 
   // used to keep track of child bridges
-  private readonly childBridges: Map<MacAddress, ChildBridgeService> = new Map()
+  // Key is HAP username (MAC address)
+  private readonly childBridges: Map<string, ChildBridgeService> = new Map()
+
+  // Matter server instance for main bridge (if enabled)
+  private matterServer?: MatterServer
+
+  // Cache for Matter bridge identifier -> ChildBridgeService lookups
+  private readonly matterBridgeCache: Map<string, ChildBridgeService> = new Map()
 
   // current server status
   private serverStatus: ServerStatus = ServerStatus.PENDING
@@ -115,8 +124,19 @@ export class Server {
       this.externalPortService,
       bridgeConfig,
       this.config.bridge,
-      this.config,
     )
+
+    // Handle platform accessory registration
+    this.api.on(InternalAPIEvent.REGISTER_PLATFORM_ACCESSORIES, this.handleRegisterPlatformAccessories.bind(this))
+    this.api.on(InternalAPIEvent.UNREGISTER_PLATFORM_ACCESSORIES, this.handleUnregisterPlatformAccessories.bind(this))
+
+    // Handle external accessories (cameras, etc.)
+    this.api.on(InternalAPIEvent.PUBLISH_EXTERNAL_ACCESSORIES, this.handlePublishExternalAccessories.bind(this))
+
+    // Handle Matter accessory registration
+    this.api.on(InternalAPIEvent.REGISTER_MATTER_ACCESSORY, this.handleRegisterMatterAccessory.bind(this))
+    this.api.on(InternalAPIEvent.UNREGISTER_MATTER_ACCESSORY, this.handleUnregisterMatterAccessory.bind(this))
+    this.api.on(InternalAPIEvent.UPDATE_MATTER_ACCESSORY_STATE, this.handleUpdateMatterAccessoryState.bind(this))
 
     // watch bridge events to check when server is online
     this.bridgeService.bridge.on(AccessoryEventTypes.ADVERTISED, () => {
@@ -141,6 +161,7 @@ export class Server {
   private setServerStatus(status: ServerStatus) {
     this.serverStatus = status
     this.ipcService.sendMessage(IpcOutgoingEvent.SERVER_STATUS_UPDATE, {
+      type: 'hap' as const, // Main bridge is HAP
       status: this.serverStatus,
       paired: this.bridgeService?.bridge?._accessoryInfo?.paired() ?? null,
       setupUri: this.bridgeService?.bridge?.setupURI() ?? null,
@@ -163,6 +184,9 @@ export class Server {
     // initialize plugins
     await this.pluginManager.initializeInstalledPlugins()
 
+    // Initialize Matter server for main bridge if enabled
+    await this.initializeMatterServer()
+
     if (this.config.platforms.length > 0) {
       promises.push(...this.loadPlatforms())
     }
@@ -170,7 +194,7 @@ export class Server {
       this.loadAccessories()
     }
 
-    // start child bridges
+    // start child HAP bridges
     for (const childBridge of this.childBridges.values()) {
       childBridge.start()
     }
@@ -185,14 +209,191 @@ export class Server {
       .then(() => this.publishBridge())
   }
 
-  public teardown(): void {
+  /**
+   * Initialize Matter server for main bridge if enabled
+   */
+  private async initializeMatterServer(): Promise<void> {
+    // Check if main bridge has matter configuration
+    if (!this.config.bridge.matter) {
+      return
+    }
+
+    // Declare matterPort outside try block so it's accessible in catch
+    let matterPort: number | undefined
+
+    try {
+      log.info('Initializing Matter server for main bridge...')
+
+      // Allocate port from pool if not explicitly configured
+      matterPort = this.config.bridge.matter.port
+      if (!matterPort) {
+        matterPort = await this.externalPortService.requestPort(`${this.config.bridge.username}:MATTER` as MacAddress)
+        if (!matterPort) {
+          matterPort = 5540 // Default Matter port
+          log.warn('No port available from pool for main Matter bridge, using default port 5540')
+        } else {
+          log.info(`Allocated port ${matterPort} from pool for main Matter bridge`)
+        }
+      }
+
+      // Create Matter server instance with config inheritance from main bridge
+      this.matterServer = new MatterServer({
+        storagePath: User.matterPath(),
+        port: matterPort,
+        uniqueId: 'main-bridge',
+        manufacturer: this.config.bridge.manufacturer,
+        model: this.config.bridge.model,
+        firmwareRevision: this.config.bridge.firmwareRevision,
+        serialNumber: this.config.bridge.serialNumber,
+        debugModeEnabled: this.options.debugModeEnabled,
+      })
+
+      // Start the Matter server
+      await this.matterServer.start()
+
+      log.info('Matter server initialized for main bridge')
+
+      // Inform the API that Matter is enabled
+      this.api._setMatterEnabled(true)
+
+      // Set the Matter server reference for API methods like getAccessoryState
+      this.api._setMatterServer(this.matterServer)
+
+      // Send Matter status update to notify UI that Matter server is ready
+      if (this.config.bridge.disableIpc !== true) {
+        this.sendMainBridgeMatterStatusUpdate()
+      }
+    } catch (error: any) {
+      log.error('Failed to initialize Matter server for main bridge:', error)
+
+      // Provide user-friendly guidance for common errors
+      if (error.message && error.message.includes('corrupted')) {
+        log.error('')
+        log.error('╔════════════════════════════════════════════════════════════════════════════╗')
+        log.error('║  MATTER STORAGE CORRUPTED                                                  ║')
+        log.error('╠════════════════════════════════════════════════════════════════════════════╣')
+        log.error('║  Your Matter storage has become corrupted. This can happen when:          ║')
+        log.error('║  • Matter.js library version changes                                       ║')
+        log.error('║  • Storage format upgrades occur                                           ║')
+        log.error('║  • Incomplete writes during shutdown                                       ║')
+        log.error('║                                                                            ║')
+        log.error('║  To fix this, delete the corrupted storage directory:                     ║')
+        log.error('║  rm -rf ~/.homebridge/matter/main-bridge                                   ║')
+        log.error('║                                                                            ║')
+        log.error('║  Note: You will need to re-pair your Matter devices after deletion.       ║')
+        log.error('╚════════════════════════════════════════════════════════════════════════════╝')
+        log.error('')
+      } else if (error.code === 'EADDRINUSE' || (error.message && error.message.includes('address already in use'))) {
+        log.error('')
+        log.error('╔════════════════════════════════════════════════════════════════════════════╗')
+        log.error('║  MATTER PORT ALREADY IN USE                                                ║')
+        log.error('╠════════════════════════════════════════════════════════════════════════════╣')
+        log.error(`║  Port ${matterPort} is already in use by another application.                    ║`)
+        log.error('║                                                                            ║')
+        log.error('║  To fix this:                                                              ║')
+        log.error('║  1. Stop the application using this port, or                              ║')
+        log.error('║  2. Configure a different port in your config.json:                       ║')
+        log.error('║     "bridge": {                                                            ║')
+        log.error('║       "matter": {                                                          ║')
+        log.error('║         "port": <different-port>                                           ║')
+        log.error('║       }                                                                    ║')
+        log.error('║     }                                                                      ║')
+        log.error('╚════════════════════════════════════════════════════════════════════════════╝')
+        log.error('')
+      }
+    }
+  }
+
+  /**
+   * Send Matter status update for main bridge
+   */
+  private sendMainBridgeMatterStatusUpdate(): void {
+    if (!this.matterServer || !this.matterServer.isServerRunning()) {
+      return
+    }
+
+    const commissioningInfo = this.matterServer.getCommissioningInfo()
+
+    // Transform property names to match UI expectations
+    const statusUpdate = {
+      type: 'matter' as const,
+      status: 'ok' as const,
+      port: this.config.bridge.matter?.port || 5540,
+      setupUri: commissioningInfo.qrCode, // Map qrCode -> setupUri for UI
+      pin: commissioningInfo.manualPairingCode, // Map manualPairingCode -> pin for UI
+      serialNumber: commissioningInfo.serialNumber,
+      passcode: commissioningInfo.passcode,
+      discriminator: commissioningInfo.discriminator,
+      name: `${this.config.bridge.name} (Matter)`,
+      plugin: 'main-bridge',
+      identifier: 'main-bridge',
+      deviceCount: this.matterServer.getAccessories().length,
+      commissioned: commissioningInfo.commissioned,
+    }
+
+    this.ipcService.sendMessage(IpcOutgoingEvent.MATTER_BRIDGE_STATUS_UPDATE, statusUpdate)
+  }
+
+  public async teardown(): Promise<void> {
     this.bridgeService.teardown()
+
+    // Stop main Matter server if running
+    if (this.matterServer) {
+      try {
+        await this.matterServer.stop()
+      } catch (error) {
+        log.error('Failed to stop Matter server:', error)
+      }
+    }
+
+    // Child bridge Matter servers are stopped by their own forked processes
+
     this.setServerStatus(ServerStatus.DOWN)
   }
 
   private publishBridge(): void {
     this.bridgeService.publishBridge()
     this.printSetupInfo(this.config.bridge.pin)
+  }
+
+  private handlePublishExternalAccessories(accessories: PlatformAccessory[]): void {
+    log.info(`Publishing ${accessories.length} external accessories`)
+    // External accessories are published via HAP
+    // Plugins should use api.matter to register Matter accessories explicitly
+  }
+
+  private handleRegisterPlatformAccessories(accessories: PlatformAccessory[]): void {
+    // Route to HAP bridge
+    this.bridgeService.handleRegisterPlatformAccessories(accessories)
+  }
+
+  private handleUnregisterPlatformAccessories(accessories: PlatformAccessory[]): void {
+    // Route to HAP bridge
+    this.bridgeService.handleUnregisterPlatformAccessories(accessories)
+  }
+
+  private handleRegisterMatterAccessory(accessory: any): void {
+    if (!this.matterServer) {
+      log.warn('Cannot register Matter accessory - Matter server is not running')
+      return
+    }
+    this.matterServer.registerAccessory(accessory)
+  }
+
+  private handleUnregisterMatterAccessory(uuid: string): void {
+    if (!this.matterServer) {
+      log.warn('Cannot unregister Matter accessory - Matter server is not running')
+      return
+    }
+    this.matterServer.unregisterAccessory(uuid)
+  }
+
+  private handleUpdateMatterAccessoryState(uuid: string, cluster: string, attributes: Record<string, any>): void {
+    if (!this.matterServer) {
+      log.warn('Cannot update Matter accessory state - Matter server is not running')
+      return
+    }
+    this.matterServer.updateAccessoryState(uuid, cluster, attributes)
   }
 
   private static loadConfig(): HomebridgeConfig {
@@ -261,6 +462,55 @@ export class Server {
     }
 
     log.info('Loaded config.json with %s accessories and %s platforms.', config.accessories.length, config.platforms.length)
+
+    // Validate Matter configuration for port conflicts
+    if (config.bridge.matter || config.platforms.some((p: any) => p._bridge?.matter) || config.accessories.some((a: any) => a._bridge?.matter)) {
+      // Validate main bridge Matter config
+      if (config.bridge.matter) {
+        const validation = MatterConfigValidator.validate(config.bridge.matter)
+        if (!validation.isValid) {
+          log.error('Main bridge Matter configuration is invalid. Matter will not be enabled for the main bridge.')
+          delete config.bridge.matter
+        }
+      }
+
+      // Validate all child bridge Matter configs and check for port conflicts
+      const childMatterValidation = MatterConfigValidator.validateAllChildMatterConfigs(
+        config.platforms as any[],
+        config.accessories as any[],
+      )
+
+      if (!childMatterValidation.isValid) {
+        log.error('Some child bridge Matter configurations are invalid. Check the errors above.')
+      }
+
+      // Additionally, check for conflicts between main bridge Matter port and child bridge ports
+      if (config.bridge.matter?.port) {
+        const mainMatterPort = config.bridge.matter.port
+        const childMatterPorts: number[] = []
+
+        for (const platform of config.platforms as any[]) {
+          if (platform._bridge?.matter?.port) {
+            childMatterPorts.push(platform._bridge.matter.port)
+          }
+        }
+
+        for (const accessory of config.accessories as any[]) {
+          if (accessory._bridge?.matter?.port) {
+            childMatterPorts.push(accessory._bridge.matter.port)
+          }
+        }
+
+        if (childMatterPorts.includes(mainMatterPort)) {
+          log.error(`Main bridge Matter port ${mainMatterPort} conflicts with a child bridge Matter port. Please use unique ports.`)
+        }
+
+        // Check for conflict with main bridge HAP port
+        if (config.bridge.port && Math.abs(config.bridge.port - mainMatterPort) < 10) {
+          log.warn(`Main bridge HAP port ${config.bridge.port} and Matter port ${mainMatterPort} are very close. Consider spacing them further apart.`)
+        }
+      }
+    }
 
     if (config.bridge.advertiser) {
       if (![
@@ -475,6 +725,14 @@ export class Server {
    * Validate an external bridge config
    */
   private validateChildBridgeConfig(type: PluginType, identifier: string, bridgeConfig: BridgeConfiguration): void {
+    // All child bridges require username
+    if (!bridgeConfig.username) {
+      throw new Error(
+        `Error loading the ${type} "${identifier}" requested in your config.json - `
+        + 'Missing required field "_bridge.username".',
+      )
+    }
+
     if (!validMacAddress(bridgeConfig.username)) {
       throw new Error(
         `Error loading the ${type} "${identifier}" requested in your config.json - `
@@ -542,9 +800,178 @@ export class Server {
     })
 
     this.ipcService.on(IpcIncomingEvent.CHILD_BRIDGE_METADATA_REQUEST, () => {
+      const childBridgeMetadata = Array.from(this.childBridges.values()).map(x => x.getMetadata())
+      this.ipcService.sendMessage(IpcOutgoingEvent.CHILD_BRIDGE_METADATA_RESPONSE, childBridgeMetadata)
+    })
+
+    // Matter bridge IPC handlers
+    // Main bridge Matter server runs in this process alongside HAP
+    // Child bridge Matter servers run in forked child processes (see childBridgeFork.ts)
+
+    this.ipcService.on(IpcIncomingEvent.RESTART_MATTER_BRIDGE, (matterBridgeId: string) => {
+      if (matterBridgeId === 'main-bridge') {
+        // Main Matter bridge runs in the main process, so restart the entire Homebridge instance
+        log.info('Restarting Homebridge (Matter bridge restart requested)...')
+        process.kill(process.pid, 'SIGTERM')
+      } else {
+        // Handle child bridge using cache for efficient lookup
+        const childBridge = this.matterBridgeCache.get(matterBridgeId)
+        if (childBridge) {
+          childBridge.restartChildBridge()
+        } else {
+          log.warn(`Child bridge ${matterBridgeId} not found for Matter restart`)
+        }
+      }
+    })
+
+    this.ipcService.on(IpcIncomingEvent.STOP_MATTER_BRIDGE, (matterBridgeId: string) => {
+      if (matterBridgeId === 'main-bridge') {
+        log.warn('Stop requested for main Matter bridge - this is not supported')
+        log.info('The main Matter bridge runs alongside the HAP bridge and cannot be stopped independently')
+      } else {
+        // Handle child bridge using cache for efficient lookup
+        const childBridge = this.matterBridgeCache.get(matterBridgeId)
+        if (childBridge) {
+          childBridge.stopChildBridge()
+        } else {
+          log.warn(`Child bridge ${matterBridgeId} not found for Matter stop`)
+        }
+      }
+    })
+
+    this.ipcService.on(IpcIncomingEvent.START_MATTER_BRIDGE, (matterBridgeId: string) => {
+      if (matterBridgeId === 'main-bridge') {
+        log.warn('Start requested for main Matter bridge - this is not supported')
+        log.info('The main Matter bridge starts automatically with Homebridge')
+      } else {
+        // Handle child bridge using cache for efficient lookup
+        const childBridge = this.matterBridgeCache.get(matterBridgeId)
+        if (childBridge) {
+          childBridge.startChildBridge()
+        } else {
+          log.warn(`Child bridge ${matterBridgeId} not found for Matter start`)
+        }
+      }
+    })
+
+    this.ipcService.on(IpcIncomingEvent.MATTER_BRIDGE_METADATA_REQUEST, () => {
+      // Return all Matter bridge metadata (main + child bridges)
+      interface MatterBridgeMetadataResponse {
+        type: 'matter'
+        status: 'ok' | 'pending'
+        port?: number
+        setupUri?: string
+        pin?: string
+        serialNumber?: string
+        name: string
+        plugin: string
+        identifier: string
+        deviceCount?: number
+        commissioned: boolean
+        matterEnabled: boolean
+        username?: string
+      }
+
+      /**
+       * Sanitize Matter bridge identifier to match MatterServer filesystem sanitization
+       * Must match the logic in MatterServer: lowercase, replace non-alphanumeric with dashes
+       */
+      const sanitizeMatterId = (id: string): string => {
+        return id
+          .replace(/[^a-z0-9]/gi, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '')
+          .toLowerCase()
+      }
+
+      const matterBridges: MatterBridgeMetadataResponse[] = []
+
+      // Add main bridge Matter metadata if enabled
+      if (this.matterServer && this.matterServer.isServerRunning()) {
+        const commissioningInfo = this.matterServer.getCommissioningInfo()
+        matterBridges.push({
+          type: 'matter',
+          status: 'ok',
+          port: this.config.bridge.matter?.port || 5540,
+          setupUri: commissioningInfo.qrCode,
+          pin: commissioningInfo.manualPairingCode,
+          serialNumber: commissioningInfo.serialNumber,
+          name: this.config.bridge.name,
+          plugin: 'main-bridge',
+          identifier: 'main-bridge',
+          deviceCount: this.matterServer.getAccessories().length,
+          commissioned: commissioningInfo.commissioned,
+          matterEnabled: true,
+        })
+      }
+
+      // Add child bridge Matter metadata
+      for (const childBridge of this.childBridges.values()) {
+        const matterInfo = childBridge.getCommissioningInfo()
+        const matterConfig = childBridge.getMatterConfig()
+        if (matterInfo && matterConfig) {
+          const metadata = childBridge.getMetadata()
+          // Sanitize the Matter identifier to match filesystem (lowercase, dashes)
+          const childIdentifier = sanitizeMatterId(metadata.matterIdentifier!)
+
+          // Populate cache for efficient lookups
+          this.matterBridgeCache.set(childIdentifier, childBridge)
+
+          matterBridges.push({
+            type: 'matter',
+            status: metadata.status === 'ok' ? 'ok' : 'pending',
+            port: matterConfig.port,
+            setupUri: matterInfo.qrCode,
+            pin: matterInfo.manualPairingCode,
+            serialNumber: matterInfo.serialNumber,
+            name: metadata.name,
+            plugin: metadata.plugin,
+            identifier: childIdentifier,
+            commissioned: matterInfo.commissioned,
+            username: metadata.username,
+            matterEnabled: true,
+          })
+        }
+      }
+
       this.ipcService.sendMessage(
-        IpcOutgoingEvent.CHILD_BRIDGE_METADATA_RESPONSE,
-        Array.from(this.childBridges.values()).map(x => x.getMetadata()),
+        IpcOutgoingEvent.MATTER_BRIDGE_METADATA_RESPONSE,
+        matterBridges,
+      )
+    })
+
+    this.ipcService.on(IpcIncomingEvent.MATTER_COMMISSIONING_INFO_REQUEST, (matterBridgeId: string) => {
+      let rawInfo: any = { commissioned: false }
+
+      // Handle main bridge
+      if (matterBridgeId === 'main-bridge') {
+        if (this.matterServer && this.matterServer.isServerRunning()) {
+          rawInfo = this.matterServer.getCommissioningInfo()
+        } else {
+          log.debug(`[Matter] Server not available when commissioning info requested for: ${matterBridgeId}`)
+        }
+      } else {
+        // Handle child bridge using plugin-identifier format (e.g., homebridge-virtual-accessories-VirtualAccessoriesForHomebridge)
+        // Use cache for efficient O(1) lookup
+        const childBridge = this.matterBridgeCache.get(matterBridgeId)
+        if (childBridge) {
+          rawInfo = childBridge.getCommissioningInfo() || { commissioned: false }
+        } else {
+          log.debug(`[Matter] Child bridge ${matterBridgeId} not found when commissioning info requested`)
+        }
+      }
+
+      // Transform property names to match MatterCommissioningInfo interface
+      const commissioningInfo = {
+        commissioned: rawInfo.commissioned || false,
+        pin: rawInfo.manualPairingCode, // Map manualPairingCode -> pin
+        setupUri: rawInfo.qrCode, // Map qrCode -> setupUri
+        serialNumber: rawInfo.serialNumber,
+      }
+
+      this.ipcService.sendMessage(
+        IpcOutgoingEvent.MATTER_COMMISSIONING_INFO_RESPONSE,
+        commissioningInfo,
       )
     })
   }

@@ -45,6 +45,10 @@ export class ChildBridgeFork {
   private api!: HomebridgeAPI
   private pluginManager!: PluginManager
   private externalPortService!: ChildBridgeExternalPortService
+  private matterServer?: import('./matter/matterServer.js').MatterServer
+
+  private matterConfig?: { port?: number }
+  private matterSerialNumber?: string
 
   private type!: PluginType
   private plugin!: Plugin
@@ -97,10 +101,6 @@ export class ChildBridgeFork {
       Logger.forceColor()
     }
 
-    if (this.bridgeOptions.customStoragePath) {
-      User.setStoragePath(this.bridgeOptions.customStoragePath)
-    }
-
     // Initialize HAP-NodeJS with a custom persist directory
     HAPStorage.setCustomStoragePath(User.persistPath())
 
@@ -123,13 +123,43 @@ export class ChildBridgeFork {
   }
 
   async startBridge(): Promise<void> {
+    // Check if Matter is configured
+    this.matterConfig = this.bridgeConfig.matter
+
+    // Initialize Matter if it's configured
+    if (this.matterConfig) {
+      Logger.internal.debug('Child bridge has Matter config (Combined HAP+Matter), starting Matter server')
+
+      // If Matter doesn't have a port configured, allocate one
+      if (!this.matterConfig.port) {
+        // Generate a unique username for Matter port allocation
+        const matterUsername = `${this.bridgeConfig.username}:MATTER` as MacAddress
+        const matterPort = await this.externalPortService.requestPort(matterUsername)
+
+        if (!matterPort) {
+          throw new Error(
+            'Failed to allocate Matter port for child bridge. '
+            + 'Please specify a port manually in the _bridge.matter configuration, or free up ports in the configured range.',
+          )
+        }
+
+        this.matterConfig.port = matterPort
+        Logger.internal.debug(`Allocated Matter port: ${this.matterConfig.port} (HAP port: ${this.bridgeConfig.port})`)
+      }
+
+      // Start Matter server
+      await this.startMatterServer(this.matterConfig)
+
+      // Send Matter bridge status to parent process
+      this.sendMatterStatusEvent()
+    }
+
     this.bridgeService = new BridgeService(
       this.api,
       this.pluginManager,
       this.externalPortService,
       this.bridgeOptions,
       this.bridgeConfig,
-      this.homebridgeConfig,
     )
 
     // watch bridge events to check when server is online
@@ -150,8 +180,17 @@ export class ChildBridgeFork {
     // load the cached accessories
     await this.bridgeService.loadCachedPlatformAccessoriesFromDisk()
 
+    // For combined HAP+Matter bridges, we should only process the platform once
+    // When _bridge.matter is configured alongside HAP, we only need to instantiate the platform once
+    let platformInstantiated = false
+
     for (const config of this.pluginConfig) {
       if (this.type === PluginType.PLATFORM) {
+        // Skip if we've already instantiated this platform (for combined HAP+Matter)
+        if (platformInstantiated) {
+          continue
+        }
+
         const plugin = this.pluginManager.getPluginForPlatform(this.identifier)
         const displayName = config.name || plugin.getPluginIdentifier()
         const logger = Logger.withPrefix(displayName)
@@ -160,11 +199,14 @@ export class ChildBridgeFork {
 
         if (HomebridgeAPI.isDynamicPlatformPlugin(platform)) {
           plugin.assignDynamicPlatform(this.identifier, platform)
+          platformInstantiated = true
         } else if (HomebridgeAPI.isStaticPlatformPlugin(platform)) { // Plugin 1.0, load accessories
           await this.bridgeService.loadPlatformAccessories(plugin, platform, this.identifier, logger)
+          platformInstantiated = true
         } else {
           // otherwise it's a IndependentPlatformPlugin which doesn't expose any methods at all.
           // We just call the constructor and let it be enabled.
+          platformInstantiated = true
         }
       } else if (this.type === PluginType.ACCESSORY) {
         const plugin = this.pluginManager.getPluginForAccessory(this.identifier)
@@ -245,8 +287,125 @@ export class ChildBridgeFork {
     })
   }
 
+  /**
+   * Sends Matter bridge status when Matter is configured
+   */
+  public sendMatterStatusEvent() {
+    if (!this.matterConfig) {
+      return
+    }
+
+    // Generate identifier from username
+    const matterBridgeId = `${this.bridgeConfig.username}-matter`
+
+    const commissioningInfo = this.matterServer?.getCommissioningInfo() ?? { commissioned: false }
+    const { qrCode, manualPairingCode, commissioned } = commissioningInfo
+
+    this.sendMessage(ChildProcessMessageEventType.MATTER_STATUS_UPDATE, {
+      type: 'matter' as const,
+      status: commissioned ? 'ok' : 'pending',
+      port: this.matterConfig.port || 5540,
+      qrCode,
+      manualPairingCode,
+      serialNumber: this.matterSerialNumber,
+      plugin: this.plugin.getPluginIdentifier(),
+      identifier: matterBridgeId,
+      username: this.bridgeConfig.username,
+      deviceCount: this.matterServer?.getAccessories().length ?? 0,
+      manuallyStopped: false,
+      pid: process.pid,
+      commissioned,
+    })
+
+    Logger.internal.debug(`Sent Matter status update for bridge: ${matterBridgeId}`)
+  }
+
+  /**
+   * Start Matter server for child bridge
+   */
+  private async startMatterServer(matterConfig: any): Promise<void> {
+    Logger.internal.info('Starting Matter server in child bridge process')
+
+    // Dynamically import the MatterServer to avoid loading it when not needed
+    const { MatterServer } = await import('./matter/matterServer.js')
+
+    // Generate unique ID from username
+    const uniqueId = `${this.bridgeConfig.username}-matter`
+
+    // Create Matter server with the provided configuration
+    this.matterServer = new MatterServer({
+      port: matterConfig.port || 5540,
+      uniqueId,
+      storagePath: User.matterPath(),
+      // Inherit debug mode from bridge options
+      debugModeEnabled: this.bridgeOptions.debugModeEnabled,
+      // Inherit configuration from bridge config
+      manufacturer: this.bridgeConfig.manufacturer,
+      model: this.bridgeConfig.model,
+      firmwareRevision: this.bridgeConfig.firmwareRevision,
+      serialNumber: this.bridgeConfig.serialNumber,
+    })
+
+    await this.matterServer.start()
+
+    // Inform the API that Matter is enabled
+    this.api._setMatterEnabled(true)
+
+    // Set the Matter server reference for API methods like getAccessoryState
+    this.api._setMatterServer(this.matterServer)
+
+    const commissioningInfo = this.matterServer.getCommissioningInfo()
+    Logger.internal.info('Matter server started with commissioning info:', commissioningInfo)
+
+    // Store the serial number for status updates
+    this.matterSerialNumber = commissioningInfo.serialNumber
+
+    // Send initial Matter status update
+    this.sendMatterStatusEvent()
+
+    // Set up event listeners for Matter API calls
+    const { InternalAPIEvent } = await import('./api.js')
+    this.api.on(InternalAPIEvent.REGISTER_MATTER_ACCESSORY, (accessory: any) => {
+      if (this.matterServer) {
+        this.matterServer.registerAccessory(accessory)
+      }
+    })
+    this.api.on(InternalAPIEvent.UNREGISTER_MATTER_ACCESSORY, (uuid: string) => {
+      if (this.matterServer) {
+        this.matterServer.unregisterAccessory(uuid)
+      }
+    })
+    this.api.on(InternalAPIEvent.UPDATE_MATTER_ACCESSORY_STATE, (uuid: string, cluster: string, attributes: Record<string, any>) => {
+      if (this.matterServer) {
+        this.matterServer.updateAccessoryState(uuid, cluster, attributes)
+      }
+    })
+
+    // Send updated Matter status with fresh commissioning info to parent
+    this.sendMatterStatusEvent()
+  }
+
+  /**
+   * Handle Matter metadata request from parent process
+   */
+  public handleMatterMetadataRequest(): void {
+    if (!this.matterConfig || !this.matterServer) {
+      return
+    }
+
+    // Send Matter bridge metadata back to parent
+    this.sendMatterStatusEvent()
+  }
+
   shutdown(): void {
     this.bridgeService.teardown()
+    // Only stop Matter server if it was initialized
+    if (this.matterServer && typeof this.matterServer.stop === 'function') {
+      Logger.internal.debug('Stopping Matter server')
+      this.matterServer.stop().catch((error: any) => {
+        Logger.internal.error('Error stopping Matter server:', error)
+      })
+    }
   }
 }
 
@@ -274,6 +433,11 @@ process.on('message', (message: ChildProcessMessageEvent<unknown>) => {
     }
     case ChildProcessMessageEventType.PORT_ALLOCATED: {
       childPluginFork.handleExternalResponse(message.data as ChildProcessPortAllocatedEventData)
+      break
+    }
+    case 'MATTER_BRIDGE_METADATA_REQUEST' as any: {
+      // Handle request for Matter bridge metadata
+      childPluginFork.handleMatterMetadataRequest()
       break
     }
   }

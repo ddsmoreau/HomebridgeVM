@@ -9,6 +9,7 @@ import hapNodeJs from 'hap-nodejs'
 import semver from 'semver'
 
 import { Logger } from './logger.js'
+import { clusters, deviceTypes } from './matter/index.js'
 import { PlatformAccessory } from './platformAccessory.js'
 import { PluginManager } from './pluginManager.js'
 import { User } from './user.js'
@@ -156,6 +157,11 @@ export const enum InternalAPIEvent {
   REGISTER_PLATFORM_ACCESSORIES = 'registerPlatformAccessories',
   UPDATE_PLATFORM_ACCESSORIES = 'updatePlatformAccessories',
   UNREGISTER_PLATFORM_ACCESSORIES = 'unregisterPlatformAccessories',
+
+  // Matter events
+  REGISTER_MATTER_ACCESSORY = 'registerMatterAccessory',
+  UNREGISTER_MATTER_ACCESSORY = 'unregisterMatterAccessory',
+  UPDATE_MATTER_ACCESSORY_STATE = 'updateMatterAccessoryState',
 }
 
 export interface API {
@@ -175,6 +181,18 @@ export interface API {
   readonly hapLegacyTypes: HAPLegacyTypes // used for older accessories/platforms
   readonly platformAccessory: typeof PlatformAccessory
   // ------------------------------------------------------------------------
+
+  /**
+   * Matter device types - Available for creating Matter accessories
+   * Always available for TypeScript type checking, just like api.hap
+   */
+  readonly matterDeviceTypes: typeof import('./matter/index.js').deviceTypes
+
+  /**
+   * Matter clusters - Available for creating Matter accessories
+   * Always available for TypeScript type checking, just like api.hap
+   */
+  readonly matterClusters: typeof import('./matter/index.js').clusters
 
   /**
    * Returns true if the current running homebridge version is greater or equal to the
@@ -202,14 +220,47 @@ export interface API {
 
   publishExternalAccessories: (pluginIdentifier: PluginIdentifier, accessories: PlatformAccessory[]) => void
 
+  // Matter methods - Always available, just like HAP methods
+  registerMatterAccessory: (accessory: import('./matter/matterTypes.js').MatterAccessory) => void
+  unregisterMatterAccessory: (uuid: string) => void
+
+  /**
+   * Update a Matter accessory's cluster state when device changes externally.
+   * Use this for state updates from: native app, physical buttons, webhooks, polling, etc.
+   * DO NOT use inside handlers - state auto-updates after handlers complete!
+   * Similar to HAP's characteristic.updateValue()
+   */
+  updateMatterAccessoryState: (uuid: string, cluster: string, attributes: Record<string, any>) => void
+
+  /**
+   * Get a Matter accessory's current cluster state.
+   * Returns the current attribute values that are exposed to Matter controllers.
+   * Similar to HAP's characteristic.value getter.
+   */
+  getAccessoryState: (uuid: string, cluster: string) => Record<string, any> | undefined
+
+  /**
+   * Check if Matter is available in this version of Homebridge
+   * @returns true if Homebridge version is >= 2.0.0-alpha.0
+   */
+  isMatterAvailable: () => boolean
+
+  /**
+   * Check if Matter is enabled for this bridge
+   * For main bridge: returns true if Matter is enabled in bridge.matter config
+   * For child bridge: returns true if Matter is enabled in the _bridge.matter config
+   * @returns true if Matter is enabled
+   */
+  isMatterEnabled: () => boolean
+
   on: ((event: 'didFinishLaunching', listener: () => void) => this) & ((event: 'shutdown', listener: () => void) => this)
 }
 
 // eslint-disable-next-line ts/no-unsafe-declaration-merging
 export declare interface HomebridgeAPI {
-  on: ((event: 'didFinishLaunching', listener: () => void) => this) & ((event: 'shutdown', listener: () => void) => this) & ((event: InternalAPIEvent.REGISTER_ACCESSORY, listener: (accessoryName: AccessoryName, accessoryConstructor: AccessoryPluginConstructor, pluginIdentifier?: PluginIdentifier) => void) => this) & ((event: InternalAPIEvent.REGISTER_PLATFORM, listener: (platformName: PlatformName, platformConstructor: PlatformPluginConstructor, pluginIdentifier?: PluginIdentifier) => void) => this) & ((event: InternalAPIEvent.PUBLISH_EXTERNAL_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this) & ((event: InternalAPIEvent.REGISTER_PLATFORM_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this) & ((event: InternalAPIEvent.UPDATE_PLATFORM_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this) & ((event: InternalAPIEvent.UNREGISTER_PLATFORM_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this)
+  on: ((event: 'didFinishLaunching', listener: () => void) => this) & ((event: 'shutdown', listener: () => void) => this) & ((event: InternalAPIEvent.REGISTER_ACCESSORY, listener: (accessoryName: AccessoryName, accessoryConstructor: AccessoryPluginConstructor, pluginIdentifier?: PluginIdentifier) => void) => this) & ((event: InternalAPIEvent.REGISTER_PLATFORM, listener: (platformName: PlatformName, platformConstructor: PlatformPluginConstructor, pluginIdentifier?: PluginIdentifier) => void) => this) & ((event: InternalAPIEvent.PUBLISH_EXTERNAL_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this) & ((event: InternalAPIEvent.REGISTER_PLATFORM_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this) & ((event: InternalAPIEvent.UPDATE_PLATFORM_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this) & ((event: InternalAPIEvent.UNREGISTER_PLATFORM_ACCESSORIES, listener: (accessories: PlatformAccessory[]) => void) => this) & ((event: InternalAPIEvent.REGISTER_MATTER_ACCESSORY, listener: (accessory: import('./matter/matterTypes.js').MatterAccessory) => void) => this) & ((event: InternalAPIEvent.UNREGISTER_MATTER_ACCESSORY, listener: (uuid: string) => void) => this) & ((event: InternalAPIEvent.UPDATE_MATTER_ACCESSORY_STATE, listener: (uuid: string, cluster: string, attributes: Record<string, any>) => void) => this)
 
-  emit: ((event: 'didFinishLaunching') => boolean) & ((event: 'shutdown') => boolean) & ((event: InternalAPIEvent.REGISTER_ACCESSORY, accessoryName: AccessoryName, accessoryConstructor: AccessoryPluginConstructor, pluginIdentifier?: PluginIdentifier) => boolean) & ((event: InternalAPIEvent.REGISTER_PLATFORM, platformName: PlatformName, platformConstructor: PlatformPluginConstructor, pluginIdentifier?: PluginIdentifier) => boolean) & ((event: InternalAPIEvent.PUBLISH_EXTERNAL_ACCESSORIES, accessories: PlatformAccessory[]) => boolean) & ((event: InternalAPIEvent.REGISTER_PLATFORM_ACCESSORIES, accessories: PlatformAccessory[]) => boolean) & ((event: InternalAPIEvent.UPDATE_PLATFORM_ACCESSORIES, accessories: PlatformAccessory[]) => boolean) & ((event: InternalAPIEvent.UNREGISTER_PLATFORM_ACCESSORIES, accessories: PlatformAccessory[]) => boolean)
+  emit: ((event: 'didFinishLaunching') => boolean) & ((event: 'shutdown') => boolean) & ((event: InternalAPIEvent.REGISTER_ACCESSORY, accessoryName: AccessoryName, accessoryConstructor: AccessoryPluginConstructor, pluginIdentifier?: PluginIdentifier) => boolean) & ((event: InternalAPIEvent.REGISTER_PLATFORM, platformName: PlatformName, platformConstructor: PlatformPluginConstructor, pluginIdentifier?: PluginIdentifier) => boolean) & ((event: InternalAPIEvent.PUBLISH_EXTERNAL_ACCESSORIES, accessories: PlatformAccessory[]) => boolean) & ((event: InternalAPIEvent.REGISTER_PLATFORM_ACCESSORIES, accessories: PlatformAccessory[]) => boolean) & ((event: InternalAPIEvent.UPDATE_PLATFORM_ACCESSORIES, accessories: PlatformAccessory[]) => boolean) & ((event: InternalAPIEvent.UNREGISTER_PLATFORM_ACCESSORIES, accessories: PlatformAccessory[]) => boolean) & ((event: InternalAPIEvent.REGISTER_MATTER_ACCESSORY, accessory: import('./matter/matterTypes.js').MatterAccessory) => boolean) & ((event: InternalAPIEvent.UNREGISTER_MATTER_ACCESSORY, uuid: string) => boolean) & ((event: InternalAPIEvent.UPDATE_MATTER_ACCESSORY_STATE, uuid: string, cluster: string, attributes: Record<string, any>) => boolean)
 }
 
 // eslint-disable-next-line ts/no-unsafe-declaration-merging
@@ -224,8 +275,51 @@ export class HomebridgeAPI extends EventEmitter implements API {
   readonly platformAccessory = PlatformAccessory
   // ------------------------------------------------------------------------
 
+  /**
+   * Matter device types - Always available like api.hap
+   */
+  public matterDeviceTypes: typeof import('./matter/index.js').deviceTypes
+
+  /**
+   * Matter clusters - Always available like api.hap
+   */
+  public matterClusters: typeof import('./matter/index.js').clusters
+
+  /**
+   * Internal state tracking whether Matter is enabled for this bridge
+   */
+  private matterEnabled = false
+
+  /**
+   * Internal reference to MatterServer for API methods that need return values
+   * @internal
+   */
+  private _matterServer: import('./matter/matterServer.js').MatterServer | null = null
+
   constructor() {
     super()
+
+    // Assign Matter types immediately (just like HAP)
+    this.matterDeviceTypes = deviceTypes
+    this.matterClusters = clusters
+  }
+
+  /**
+   * Internal method to set Matter enabled status
+   * Called by Server or ChildBridgeFork after Matter initialization
+   * @internal
+   */
+  _setMatterEnabled(enabled: boolean): void {
+    this.matterEnabled = enabled
+  }
+
+  /**
+   * Internal method to set MatterServer reference
+   * Called by Server or ChildBridgeFork after creating MatterServer
+   * @internal
+   */
+  _setMatterServer(server: import('./matter/matterServer.js').MatterServer | null): void {
+    this._matterServer = server
   }
 
   public versionGreaterOrEqual(version: string): boolean {
@@ -320,5 +414,69 @@ export class HomebridgeAPI extends EventEmitter implements API {
     })
 
     this.emit(InternalAPIEvent.UNREGISTER_PLATFORM_ACCESSORIES, accessories)
+  }
+
+  // ------------------ MATTER METHODS ------------------
+
+  /**
+   * Register a Matter accessory
+   * @param accessory - The Matter accessory to register
+   *
+   * Note: Matter must be enabled in your config for this to work.
+   * If Matter is not enabled, a warning will be logged but your plugin will continue to work normally.
+   */
+  registerMatterAccessory(accessory: import('./matter/matterTypes.js').MatterAccessory): void {
+    this.emit(InternalAPIEvent.REGISTER_MATTER_ACCESSORY, accessory)
+  }
+
+  /**
+   * Unregister a Matter accessory by UUID
+   * @param uuid - The UUID of the accessory to unregister
+   */
+  unregisterMatterAccessory(uuid: string): void {
+    this.emit(InternalAPIEvent.UNREGISTER_MATTER_ACCESSORY, uuid)
+  }
+
+  /**
+   * Update a Matter accessory's cluster state
+   * @param uuid - The UUID of the accessory
+   * @param cluster - The cluster name (e.g., 'onOff', 'levelControl')
+   * @param attributes - The attributes to update
+   */
+  updateMatterAccessoryState(uuid: string, cluster: string, attributes: Record<string, any>): void {
+    this.emit(InternalAPIEvent.UPDATE_MATTER_ACCESSORY_STATE, uuid, cluster, attributes)
+  }
+
+  /**
+   * Get a Matter accessory's current cluster state
+   * @param uuid - The UUID of the accessory
+   * @param cluster - The cluster name (e.g., 'onOff', 'levelControl')
+   * @returns Current cluster attribute values, or undefined if not found
+   */
+  getAccessoryState(uuid: string, cluster: string): Record<string, any> | undefined {
+    if (!this._matterServer) {
+      log.debug('Matter server not available for getAccessoryState')
+      return undefined
+    }
+
+    return this._matterServer.getAccessoryState(uuid, cluster)
+  }
+
+  /**
+   * Check if Matter is available in this version of Homebridge
+   * @returns true if Homebridge version satisfies >= 2.0.0-alpha.0
+   */
+  isMatterAvailable(): boolean {
+    return semver.gte(this.serverVersion, '2.0.0-alpha.0')
+  }
+
+  /**
+   * Check if Matter is enabled for this bridge
+   * For main bridge: returns true if Matter is enabled in bridge.matter config
+   * For child bridge: returns true if Matter is enabled in the _bridge.matter config
+   * @returns true if Matter is enabled
+   */
+  isMatterEnabled(): boolean {
+    return this.matterEnabled
   }
 }

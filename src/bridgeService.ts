@@ -62,6 +62,9 @@ export interface BridgeConfiguration {
   firmwareRevision?: string
   serialNumber?: string
   debugModeEnabled?: boolean
+  matter?: {
+    port?: number
+  }
   env?: {
     DEBUG?: string
     NODE_OPTIONS?: string
@@ -128,7 +131,6 @@ export class BridgeService {
     private externalPortService: ExternalPortService,
     private bridgeOptions: BridgeOptions,
     private bridgeConfig: BridgeConfiguration,
-    private config: HomebridgeConfig,
   ) {
     this.storageService = new StorageService(this.bridgeOptions.cachedAccessoriesDir)
     this.storageService.initSync()

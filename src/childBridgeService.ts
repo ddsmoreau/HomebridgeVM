@@ -9,6 +9,7 @@ import type {
   HomebridgeConfig,
   PlatformConfig,
 } from './bridgeService.js'
+import type { BaseBridgeMetadata } from './bridgeTypes.js'
 import type { ExternalPortService } from './externalPortService.js'
 import type { IpcService } from './ipcService.js'
 import type { Logging } from './logger.js'
@@ -71,6 +72,11 @@ export const enum ChildProcessMessageEventType {
    * Sent from the child to update its current status
    */
   STATUS_UPDATE = 'status',
+
+  /**
+   * Sent from the child when it has Matter config alongside HAP
+   */
+  MATTER_STATUS_UPDATE = 'matterStatus',
 }
 
 // eslint-disable-next-line no-restricted-syntax
@@ -124,18 +130,26 @@ export interface ChildBridgePairedStatusEventData {
   setupUri: string | null
 }
 
-export interface ChildMetadata {
+/**
+ * HAP child bridge metadata
+ *
+ * Extends the base bridge metadata with HAP-specific properties.
+ * This ensures consistency with Matter bridge metadata while maintaining
+ * HAP-specific fields like paired, setupUri, and pin.
+ */
+export interface ChildMetadata extends Omit<BaseBridgeMetadata, 'type' | 'status' | 'manuallyStopped'> {
+  type: 'hap'
   status: ChildBridgeStatus
   paired?: boolean | null
   setupUri?: string | null
   username: MacAddress
-  port?: number
   pin: string
-  name: string
-  plugin: string
-  identifier: string
   manuallyStopped: boolean
-  pid?: number
+  matterConfig?: {
+    port?: number
+    name?: string
+  }
+  matterIdentifier?: string
 }
 
 /**
@@ -151,6 +165,13 @@ export class ChildBridgeService {
   private pairedStatus: boolean | null = null
   private manuallyStopped = false
   private setupUri: string | null = null
+  private matterCommissioningInfo?: {
+    qrCode?: string
+    manualPairingCode?: string
+    serialNumber?: string
+    commissioned: boolean
+  }
+
   private pluginConfig: Array<PlatformConfig | AccessoryConfig> = []
   private log: Logging
   private displayName?: string
@@ -276,6 +297,38 @@ export class ChildBridgeService {
           this.sendStatusUpdate()
           break
         }
+        case ChildProcessMessageEventType.MATTER_STATUS_UPDATE: {
+          // Store Matter commissioning info from child process
+          const matterData = message.data as any
+          this.matterCommissioningInfo = {
+            qrCode: matterData.qrCode,
+            manualPairingCode: matterData.manualPairingCode,
+            serialNumber: matterData.serialNumber,
+            commissioned: matterData.commissioned || false,
+          }
+
+          // Sanitize Matter bridge identifier to match MatterServer filesystem sanitization
+          // Must match the logic in MatterServer: lowercase, replace non-alphanumeric with dashes
+          const sanitizedIdentifier = matterData.identifier
+            ?.replace(/[^a-z0-9]/gi, '-')
+            .replace(/-+/g, '-')
+            .replace(/^-|-$/g, '')
+            .toLowerCase()
+
+          // Transform property names to match UI expectations before forwarding
+          const transformedData = {
+            ...matterData,
+            identifier: sanitizedIdentifier, // Use sanitized identifier
+            setupUri: matterData.qrCode, // Map qrCode -> setupUri for UI
+            pin: matterData.manualPairingCode, // Map manualPairingCode -> pin for UI
+            matterEnabled: true, // Required by bridges widget
+            username: this.bridgeConfig.username, // Add HAP bridge username for UI display
+          }
+
+          // Forward Matter status updates to IPC service with transformed property names
+          this.ipcService.sendMessage(IpcOutgoingEvent.MATTER_BRIDGE_STATUS_UPDATE, transformedData)
+          break
+        }
       }
     })
   }
@@ -396,6 +449,7 @@ export class ChildBridgeService {
       model: this.bridgeConfig.model || this.homebridgeConfig.bridge.model,
       firmwareRevision: this.bridgeConfig.firmwareRevision || this.homebridgeConfig.bridge.firmwareRevision,
       serialNumber: this.bridgeConfig.serialNumber || this.bridgeConfig.username,
+      matter: this.bridgeConfig.matter,
     }
 
     const bridgeOptions: BridgeOptions = {
@@ -537,6 +591,7 @@ export class ChildBridgeService {
    */
   public getMetadata(): ChildMetadata {
     return {
+      type: 'hap' as const,
       status: this.bridgeStatus,
       paired: this.pairedStatus,
       setupUri: this.setupUri,
@@ -548,6 +603,29 @@ export class ChildBridgeService {
       identifier: this.identifier,
       pid: this.child?.pid,
       manuallyStopped: this.manuallyStopped,
+      matterConfig: this.bridgeConfig.matter,
+      matterIdentifier: this.bridgeConfig.matter ? `${this.bridgeConfig.username}-matter` : undefined,
     }
+  }
+
+  /**
+   * Get Matter commissioning info if available
+   */
+  getCommissioningInfo(): {
+    qrCode?: string
+    manualPairingCode?: string
+    serialNumber?: string
+    commissioned: boolean
+  } | undefined {
+    return this.matterCommissioningInfo
+  }
+
+  /**
+   * Get Matter config if available
+   */
+  getMatterConfig(): {
+    port?: number
+  } | undefined {
+    return this.bridgeConfig.matter
   }
 }
